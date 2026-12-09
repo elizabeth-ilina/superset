@@ -16,14 +16,27 @@
 # under the License.
 from __future__ import annotations
 
-from typing import Any
+import logging
+from typing import Any, TYPE_CHECKING
 
 import pyarrow as pa
+from flask_babel import gettext as __
 
 from superset import db, is_feature_enabled
 from superset.common.db_query_status import QueryStatus
 from superset.daos.database import DatabaseDAO
-from superset.models.sql_lab import TabState
+from superset.errors import ErrorLevel, SupersetError, SupersetErrorType
+from superset.exceptions import SupersetErrorException, SupersetParseError
+from superset.models.sql_lab import Query, TabState
+from superset.sql.parse import SQLScript
+from superset.sqllab.limiting_factor import LimitingFactor
+from superset.utils.core import apply_max_row_limit
+
+if TYPE_CHECKING:
+    from superset.db_engine_specs.base import BaseEngineSpec
+
+logger = logging.getLogger(__name__)
+
 
 DATABASE_KEYS = [
     "allow_file_upload",
@@ -32,6 +45,8 @@ DATABASE_KEYS = [
     "allow_dml",
     "allow_run_async",
     "allows_cost_estimate",
+    "query_cost_warning",
+    "query_warning_state",
     "allows_subquery",
     "backend",
     "database_name",
@@ -43,6 +58,32 @@ DATABASE_KEYS = [
     "allow_multi_catalog",
     "engine_information",
 ]
+
+
+def get_query_limit(query_limit: int | None) -> int:
+    """Normalize the SQL Lab dropdown limit using the execution row cap."""
+    limit = apply_max_row_limit(query_limit or 0)
+    if limit < 0:
+        logger.warning("Invalid limit of %i specified. Defaulting to max limit.", limit)
+        limit = 0
+    return limit
+
+
+def set_query_limit(
+    query: Query,
+    rendered_query: str,
+    limit: int,
+    db_engine_spec: type[BaseEngineSpec],
+) -> None:
+    """Choose the execution limit and record whether SQL or the dropdown sets it."""
+    sql_limit = db_engine_spec.get_limit_from_sql(rendered_query)
+    if sql_limit is None or sql_limit > limit:
+        query.limiting_factor = LimitingFactor.DROPDOWN
+    elif limit > sql_limit:
+        query.limiting_factor = LimitingFactor.QUERY
+    else:
+        query.limiting_factor = LimitingFactor.QUERY_AND_DROPDOWN
+    query.limit = min(lim for lim in (sql_limit, limit) if lim is not None)
 
 
 def apply_display_max_row_configuration_if_require(  # pylint: disable=invalid-name
@@ -117,3 +158,42 @@ def bootstrap_sqllab_data(user_id: int | None) -> dict[str, Any]:
         "active_tab": active_tab.to_dict() if active_tab else None,
         "databases": databases,
     }
+
+
+def is_export_sql_read_only(sql: str, engine: str) -> bool:
+    """Reject detected writes and opaque scripting bodies unsafe to rerun."""
+    try:
+        script = SQLScript(sql, engine)
+        # Opaque control flow can hide writes on any SQL engine. BigQuery
+        # parsing can also omit branches and trailing statements, so keep its
+        # stricter policy for every unparseable statement. Metadata and KQL
+        # reads on other engines do not become unsafe just for lacking an AST.
+        return not (
+            (engine == "bigquery" and script.has_unparseable_statement)
+            or script.has_opaque_scripting_body()
+            or script.has_mutation()
+        )
+    except SupersetParseError:
+        # Unsupported BigQuery scripting syntax may hide writes. Other engines
+        # retain their export fallback rather than treating a parse failure as
+        # proof of mutation (e.g. dialect-specific metadata commands).
+        return engine != "bigquery"
+
+
+def validate_export_sql(sql: str, engine: str) -> None:
+    """Reject export re-execution of scripts that can repeat writes."""
+    if not is_export_sql_read_only(sql, engine):
+        raise SupersetErrorException(
+            SupersetError(
+                message=__(
+                    "Export cannot re-execute scripts that modify data or schema, "
+                    "opaque control-flow blocks on any engine, or BigQuery statements "
+                    "that cannot be fully parsed. Export stored results instead; "
+                    "if unavailable, run a standalone read-only query to export "
+                    "the data."
+                ),
+                error_type=SupersetErrorType.RESULTS_BACKEND_ERROR,
+                level=ErrorLevel.ERROR,
+            ),
+            status=400,
+        )

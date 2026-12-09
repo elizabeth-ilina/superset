@@ -25,6 +25,9 @@ permissions:
 
 jobs:
   refresh-baseline:
+    # The nightly baseline is only consumed by upstream pull requests; forks
+    # and mirrors can still start it manually.
+    if: github.event_name != 'schedule' || github.repository == 'apache/superset'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
@@ -44,7 +47,8 @@ jobs:
             --target superset-node-ci \
             .
 
-      # Same cache the PR-time bundle-size job restores/writes -- webpack's
+      # Same cache the PR-time bundle-size job restores (it doesn't save; this
+      # run is what writes it, on master, where every PR can read it) -- webpack's
       # persistent filesystem cache turns a warm production build into ~20s
       # instead of several minutes. See superset-frontend.yml for the
       # matching restore step and why it's keyed this way.
@@ -89,7 +93,7 @@ jobs:
           -v ${{ github.workspace }}/superset/static/assets:/app/superset/static/assets \
           --rm $TAG \
           bash -c \
-          "npm i && BUNDLE_SIZE_STATS=true BUNDLE_ANALYZER=true npm run build -- --json=bundle-stats/stats.json"
+          "BUNDLE_SIZE_STATS=true BUNDLE_ANALYZER=true npm run build -- --json=bundle-stats/stats.json"
 
       - name: Summarize bundle size
         run: |

@@ -31,12 +31,36 @@ from sqlalchemy.engine.url import make_url
 from sqlalchemy.sql import sqltypes
 from sqlalchemy_bigquery import BigQueryDialect
 
+from superset.app import SupersetApp
 from superset.sql.parse import Table
 from superset.superset_typing import FetchedRows, ResultSetColumnType
 from superset.utils import json
 from superset.utils.core import GenericDataType
 from tests.unit_tests.db_engine_specs.utils import assert_convert_dttm
 from tests.unit_tests.fixtures.common import dttm  # noqa: F401
+
+
+@pytest.mark.parametrize(
+    "processed,expected",
+    [
+        (None, {}),
+        (0, {"B Processed": 0}),
+        (1025, {"KB Processed": 1.0}),
+        (1024**4 + 1, {"GB Processed": 1024.0}),
+    ],
+)
+def test_manual_dry_run_preserves_display_fields(
+    processed: int | None, expected: dict[str, int | float]
+) -> None:
+    """Manual dry runs retain their display units without adding raw-value fields."""
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    client = mock.MagicMock()
+    client.query.return_value.total_bytes_processed = processed
+    result = BigQueryEngineSpec.custom_estimate_statement_cost("SELECT 1", client)
+
+    assert result == expected
+    assert client.query.call_args.kwargs["job_config"].dry_run is True
 
 
 def test_get_fields() -> None:
@@ -530,6 +554,76 @@ def test_get_time_partition_column_uses_catalog_in_table_reference(
     client.get_table.assert_called_once_with("other_project.my_dataset.my_table")
 
 
+def test_get_extra_table_metadata_table_not_found(mocker: MockerFixture) -> None:
+    """
+    Test that a missing table yields empty extra metadata instead of raising.
+    """
+    from google.api_core.exceptions import NotFound
+
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    mocker.patch.object(
+        BigQueryEngineSpec,
+        "get_time_partition_column",
+        side_effect=NotFound("table gone"),
+    )
+
+    result = BigQueryEngineSpec.get_extra_table_metadata(
+        mock.Mock(), Table("my_table", "my_dataset", "my_project")
+    )
+
+    assert result == {}
+
+
+def test_get_extra_table_metadata_other_errors_propagate(
+    mocker: MockerFixture,
+) -> None:
+    """
+    Test that errors other than NotFound (e.g. 403) are not swallowed.
+    """
+    from google.api_core.exceptions import Forbidden
+
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    mocker.patch.object(
+        BigQueryEngineSpec,
+        "get_time_partition_column",
+        side_effect=Forbidden("denied"),
+    )
+
+    with pytest.raises(Forbidden):
+        BigQueryEngineSpec.get_extra_table_metadata(
+            mock.Mock(), Table("my_table", "my_dataset", "my_project")
+        )
+
+
+def test_get_extra_table_metadata_partitioned(mocker: MockerFixture) -> None:
+    """
+    Test that partitioned tables still return partition metadata.
+    """
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    mocker.patch.object(
+        BigQueryEngineSpec, "get_time_partition_column", return_value="ds"
+    )
+    mocker.patch.object(
+        BigQueryEngineSpec, "get_max_partition_id", return_value="20240101"
+    )
+    mocker.patch.object(BigQueryEngineSpec, "select_star", return_value="SELECT 1")
+    mocker.patch.object(BigQueryEngineSpec, "get_engine")
+
+    result = BigQueryEngineSpec.get_extra_table_metadata(
+        mock.Mock(), Table("my_table", "my_dataset", "my_project")
+    )
+
+    assert result["partitions"] == {
+        "cols": ["ds"],
+        "latest": {"ds": "20240101"},
+        "partitionQuery": "SELECT 1",
+    }
+    assert result["indexes"][0]["cols"] == ["ds"]
+
+
 def test_adjust_engine_params_catalog_as_host() -> None:
     """
     Test passing a custom catalog.
@@ -734,6 +828,8 @@ def _patch_bq_fetch_deps(
     app = mocker.patch(
         "superset.db_engine_specs.bigquery.current_app", new_callable=mock.MagicMock
     )
+    flask_g.bq_memory_limited = False
+    flask_g.bq_memory_limited_row_count = 0
     # Make current_app truthy and .config.get() return a plain int
     app.__bool__ = mock.Mock(return_value=True)
     app.config = mock.MagicMock()
@@ -831,6 +927,95 @@ def test_fetch_data_eof_probe_preserves_budgeted_rows(
     assert cursor.fetchmany.call_args_list == expected_calls
     assert list(remaining) == []
     cursor.fetchall.assert_not_called()
+
+
+@pytest.mark.parametrize("sample_rows", [2, 4])
+@pytest.mark.parametrize(
+    ("offset_fetch", "expected_count"),
+    [
+        ("complete", 4),
+        ("empty", 4),
+        ("fallback", 4),
+        ("download", 4),
+        ("disabled", 4),
+        ("smaller_cap", 2),
+        ("larger_cap", 4),
+    ],
+)
+def test_fetch_data_preserves_time_offset_truncation(
+    app: SupersetApp,
+    mocker: MockerFixture,
+    sample_rows: int,
+    offset_fetch: str,
+    expected_count: int,
+) -> None:
+    """An offset fetch cannot erase a main query's cached truncation warning."""
+    from datetime import timedelta
+
+    import pandas as pd
+    from flask import g
+
+    from superset.common.utils.query_cache_manager import QueryCacheManager
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+    from superset.models.helpers import QueryResult
+    from superset.utils.fetch_memory_cap import fetch_memory_cap_disabled
+
+    mocker.patch.dict(app.config, {"BQ_FETCH_MAX_MB": 1})
+    mocker.patch(
+        "superset.db_engine_specs.bigquery._BQ_INITIAL_SAMPLE_ROWS", sample_rows
+    )
+    # Four rows fill 1 MiB, exercising both sample and second-batch truncation.
+    mocker.patch("superset.db_engine_specs.bigquery.sys.getsizeof", return_value=131072)
+    persist = mocker.patch.object(QueryCacheManager, "set", return_value=True)
+
+    def cursor_for(row_count: int) -> mock.MagicMock:
+        """Build a forward-only cursor for each main or offset query."""
+        rows = [(i,) for i in range(row_count)]
+        remaining = iter(rows)
+        cursor = mock.MagicMock()
+        cursor.fetchmany.side_effect = lambda size: list(islice(remaining, size))
+        cursor.fetchall.return_value = rows
+        return cursor
+
+    with app.test_request_context():
+        main = BigQueryEngineSpec.fetch_data(cursor_for(10))
+        assert len(main) == 4
+        assert g.bq_memory_limited is True
+        offset_cursor = cursor_for(3 if offset_fetch == "complete" else 0)
+        if offset_fetch == "fallback":
+            offset_cursor.fetchmany.side_effect = RuntimeError("initial read failed")
+            offset_cursor.fetchall.return_value = [(1,)]
+        if offset_fetch in {"smaller_cap", "larger_cap"}:
+            mocker.patch("superset.db_engine_specs.bigquery._BQ_INITIAL_SAMPLE_ROWS", 2)
+            mocker.patch(
+                "superset.db_engine_specs.bigquery.sys.getsizeof",
+                return_value=262144 if offset_fetch == "smaller_cap" else 65536,
+            )
+            offset_cursor = cursor_for(10)
+        if offset_fetch == "disabled":
+            app.config["BQ_FETCH_MAX_MB"] = None
+        if offset_fetch == "download":
+            with fetch_memory_cap_disabled():
+                BigQueryEngineSpec.fetch_data(offset_cursor)
+        else:
+            BigQueryEngineSpec.fetch_data(offset_cursor)
+
+        cache = QueryCacheManager()
+        cache.set_query_result(
+            key="time-comparison",
+            query_result=QueryResult(
+                df=pd.DataFrame(main), query="", duration=timedelta(0)
+            ),
+        )
+        assert cache.bq_memory_limited is True
+        assert cache.bq_memory_limited_row_count == expected_count
+        assert persist.call_args.kwargs["value"]["bq_memory_limited"] is True
+        assert (
+            persist.call_args.kwargs["value"]["bq_memory_limited_row_count"]
+            == expected_count
+        )
+        assert g.bq_memory_limited is False
+        assert g.bq_memory_limited_row_count == 0
 
 
 def test_fetch_data_empty_result(mocker: MockerFixture) -> None:
@@ -948,6 +1133,120 @@ def test_fetch_data_converts_bigquery_row_objects(mocker: MockerFixture) -> None
 
     assert result == [(1, "a"), (2, "b")]
     assert flask_g.bq_memory_limited is False
+
+
+def _bq_rows_over_one_mb_budget(
+    mocker: MockerFixture, row_count: int
+) -> tuple[list[tuple[int]], mock.MagicMock]:
+    """A cursor over ``row_count`` rows estimated at 256 KiB each (4 fit 1 MiB)."""
+    mocker.patch("superset.db_engine_specs.bigquery._BQ_INITIAL_SAMPLE_ROWS", 4)
+    mocker.patch("superset.db_engine_specs.bigquery.sys.getsizeof", return_value=131072)
+    rows = [(i,) for i in range(row_count)]
+    remaining = iter(rows)
+    cursor = mock.MagicMock()
+    cursor.description = [("n", "INTEGER", None, None, None, None, None)]
+    cursor.fetchmany.side_effect = lambda size: list(islice(remaining, size))
+    cursor.fetchall.side_effect = lambda: list(remaining)
+    return rows, cursor
+
+
+def test_fetch_data_ignores_memory_cap_for_downloads(mocker: MockerFixture) -> None:
+    """
+    Fetches for downloads (CSV/XLSX exports) are not rendered in the browser,
+    so they return every row instead of stopping at ``BQ_FETCH_MAX_MB``.
+    """
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+    from superset.utils.fetch_memory_cap import fetch_memory_cap_disabled
+
+    flask_g, app = _patch_bq_fetch_deps(mocker, max_mb=1)
+    mocker.patch("superset.db_engine_specs.bigquery.has_app_context", return_value=True)
+    app.config = {"BQ_FETCH_MAX_MB": 1}
+    rows, cursor = _bq_rows_over_one_mb_budget(mocker, row_count=10)
+
+    with fetch_memory_cap_disabled():
+        result = BigQueryEngineSpec.fetch_data(cursor)
+
+    assert result == rows
+    assert not getattr(result, "truncated", False)
+    assert flask_g.bq_memory_limited is False
+    assert flask_g.bq_memory_limited_row_count == 10
+
+
+def test_fetch_data_download_scope_still_honors_row_limit(
+    mocker: MockerFixture,
+) -> None:
+    """Skipping the memory cap keeps the caller's row limit."""
+    from superset.db_engine_specs.base import LimitMethod
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+    from superset.utils.fetch_memory_cap import fetch_memory_cap_disabled
+
+    _, app = _patch_bq_fetch_deps(mocker, max_mb=1)
+    mocker.patch("superset.db_engine_specs.bigquery.has_app_context", return_value=True)
+    app.config = {"BQ_FETCH_MAX_MB": 1}
+    mocker.patch.object(BigQueryEngineSpec, "limit_method", LimitMethod.FETCH_MANY)
+    rows, cursor = _bq_rows_over_one_mb_budget(mocker, row_count=10)
+
+    with fetch_memory_cap_disabled():
+        result = BigQueryEngineSpec.fetch_data(cursor, limit=7)
+
+    assert result == rows[:7]
+
+
+def test_fetch_data_keeps_memory_cap_outside_download_scope(
+    mocker: MockerFixture,
+) -> None:
+    """On-screen fetches keep the cap once the download scope has exited."""
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+    from superset.utils.fetch_memory_cap import fetch_memory_cap_disabled
+
+    flask_g, app = _patch_bq_fetch_deps(mocker, max_mb=1)
+    mocker.patch("superset.db_engine_specs.bigquery.has_app_context", return_value=True)
+    app.config = {"BQ_FETCH_MAX_MB": 1}
+    with fetch_memory_cap_disabled():
+        pass
+    rows, cursor = _bq_rows_over_one_mb_budget(mocker, row_count=10)
+
+    result = BigQueryEngineSpec.fetch_data(cursor)
+
+    assert result == rows[:4]
+    assert isinstance(result, FetchedRows)
+    assert result.truncated is True
+    assert flask_g.bq_memory_limited is True
+
+
+@pytest.mark.parametrize("max_mb", [None, 0])
+def test_fetch_data_memory_cap_can_be_disabled(
+    mocker: MockerFixture, max_mb: int | None
+) -> None:
+    """``BQ_FETCH_MAX_MB = None`` (or ``0``) turns the cap off."""
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    flask_g, app = _patch_bq_fetch_deps(mocker)
+    mocker.patch("superset.db_engine_specs.bigquery.has_app_context", return_value=True)
+    app.config = {"BQ_FETCH_MAX_MB": max_mb}
+    rows, cursor = _bq_rows_over_one_mb_budget(mocker, row_count=10)
+
+    result = BigQueryEngineSpec.fetch_data(cursor)
+
+    assert result == rows
+    assert flask_g.bq_memory_limited is False
+
+
+@pytest.mark.parametrize("max_mb", [200, None, 0])
+def test_has_fetch_memory_cap(mocker: MockerFixture, max_mb: int | None) -> None:
+    """
+    Engines that can truncate fetches report a memory cap whatever its current
+    setting, so cached results stay keyed apart from downloads when it changes.
+    """
+    from superset.db_engine_specs.base import BaseEngineSpec
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    _, app = _patch_bq_fetch_deps(mocker)
+    mocker.patch("superset.db_engine_specs.bigquery.has_app_context", return_value=True)
+    app.config = {"BQ_FETCH_MAX_MB": max_mb}
+
+    assert BigQueryEngineSpec.has_fetch_memory_cap() is True
+    assert BaseEngineSpec.has_fetch_memory_cap() is False
 
 
 def test_string_literal_with_apostrophe() -> None:
@@ -1528,3 +1827,400 @@ def test_expand_nested_columns_keeps_user_alias() -> None:
         "calendar.day",
     ]
     assert result[2] is columns[1]
+
+
+@pytest.mark.parametrize(
+    "value,accuracy,row_security,expected",
+    [
+        ("0", "PRECISE", False, 0),
+        ("100", "PRECISE", False, 100),
+        (str(2**60 + 1), "PRECISE", False, 2**60 + 1),
+        ("101", "LOWER_BOUND", False, 101),
+        ("100", "LOWER_BOUND", False, 100),
+        ("101", "UPPER_BOUND", False, 101),
+        ("100", "UPPER_BOUND", False, 100),
+        ("0", "UNKNOWN", False, 0),
+        ("101", None, False, 101),
+        ("101", "PRECISE", True, None),
+        (None, "PRECISE", False, None),
+        ("masked", "PRECISE", False, None),
+        ("1.5", "PRECISE", False, None),
+        (True, "PRECISE", False, None),
+        (-1, "PRECISE", False, None),
+        pytest.param("9" * 5000, "PRECISE", False, None, id="exceeds-int-digit-limit"),
+    ],
+)
+def test_warning_dry_run_uses_execution_client_and_raw_statistics(
+    mocker: MockerFixture,
+    value: object,
+    accuracy: str | None,
+    row_security: bool,
+    expected: int | None,
+) -> None:
+    """Exercise the SDK and driver's real connection shapes without a warehouse."""
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud.bigquery import Client, QueryJob
+    from sqlalchemy import create_engine
+
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+    from superset.utils.core import QuerySource
+
+    assert BigQueryEngineSpec.get_query_cost_warning_metric() == "bytes_processed"
+
+    # Patch only credential discovery; let the installed driver construct its client.
+    mocker.patch(
+        "google.auth.default", return_value=(AnonymousCredentials(), "project")
+    )
+    engine = create_engine(
+        "bigquery://project/dataset?location=EU&priority=BATCH&maximum_bytes_billed=10000"
+    )
+    database = mocker.MagicMock()
+    database.mutate_sql_based_on_config.side_effect = lambda sql, **kwargs: sql
+    connection = engine.raw_connection()
+    database.get_raw_connection.return_value.__enter__.return_value = connection
+    client = connection.driver_connection._client
+    assert isinstance(client, Client)
+    job = QueryJob.from_api_repr(
+        {
+            "jobReference": {
+                "jobId": "dry-run",
+                "projectId": "project",
+                "location": "EU",
+            },
+            "configuration": {"query": {"query": "SELECT 1"}, "dryRun": True},
+            "statistics": {
+                "query": {
+                    "totalBytesProcessed": value,
+                    "totalBytesProcessedAccuracy": accuracy,
+                },
+                "rowLevelSecurityStatistics": {"rowLevelSecurityApplied": row_security},
+            },
+        },
+        client,
+    )
+    api_call = mocker.patch.object(client, "_call_api", return_value=job._properties)
+    query = mocker.spy(client, "query")
+    try:
+        estimate = BigQueryEngineSpec.estimate_query_cost_for_warning(
+            database, "project", "dataset", "SELECT 1"
+        )
+        query.assert_called_once()
+        assert estimate.accuracy == (None if row_security else accuracy)
+        assert bool(estimate.unavailable_reason) is row_security
+        assert estimate.value == expected
+        if row_security:
+            assert estimate.unavailable_reason is not None
+            assert "row-level security" in estimate.unavailable_reason
+        if value == str(2**60 + 1):
+            assert estimate.value == 2**60 + 1
+        config = query.call_args.kwargs["job_config"]
+        assert config.dry_run is True
+        submitted = api_call.call_args.kwargs["data"]
+        assert submitted["configuration"]["dryRun"] is True
+        assert submitted["configuration"]["query"]["defaultDataset"] == {
+            "projectId": "project",
+            "datasetId": "dataset",
+        }
+        assert submitted["configuration"]["query"]["priority"] == "BATCH"
+        assert submitted["configuration"]["query"]["maximumBytesBilled"] == "10000"
+        assert submitted["jobReference"]["location"] == "EU"
+        assert query.call_args.kwargs["job_retry"] is None
+        assert client.project == "project"
+        assert client.location == "EU"
+        defaults = client.default_query_job_config
+        assert defaults.default_dataset.dataset_id == "dataset"
+        assert defaults.priority == "BATCH"
+        assert defaults.maximum_bytes_billed == 10000
+        database.get_raw_connection.assert_called_once_with(
+            catalog="project", schema="dataset", source=QuerySource.SQL_LAB
+        )
+    finally:
+        connection.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        (
+            "SELECT PARSE_DATE('%%Y-%%m-%%d', '2026-01-01')",
+            "SELECT PARSE_DATE('%Y-%m-%d', '2026-01-01')",
+        ),
+        ("SELECT '50%'", "SELECT '50%'"),
+        ("SELECT '%%%%'", "SELECT '%%'"),
+        ("SELECT 1", "SELECT 1"),
+    ],
+)
+def test_warning_sql_matches_dbapi_execution_formatting(
+    mocker: MockerFixture, sql: str, expected: str
+) -> None:
+    """Direct dry runs match the real driver's single percent-unescaping pass."""
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud.bigquery import Client, QueryJob
+    from google.cloud.bigquery.dbapi import Connection
+
+    from superset.db_engine_specs.base import BaseEngineSpec
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    client = Client(project="project", credentials=AnonymousCredentials())
+    connection = Connection(client=client, prefer_bqstorage_client=False)
+    database = mocker.MagicMock()
+    database.mutate_sql_based_on_config.side_effect = lambda sql, **kwargs: sql
+    database.get_raw_connection.return_value.__enter__.return_value = SimpleNamespace(
+        driver_connection=connection
+    )
+    job = QueryJob("dry-run", sql, client)
+    api_call = mocker.patch.object(client, "_call_api", return_value=job._properties)
+    process = mocker.spy(BigQueryEngineSpec, "process_statement")
+    try:
+        BigQueryEngineSpec.estimate_query_cost_for_warning(
+            database, "project", "dataset", sql
+        )
+        process.assert_called_once()
+        api_call.assert_called_once()
+        warning_request = api_call.call_args.kwargs["data"]
+        assert warning_request["configuration"]["dryRun"] is True
+
+        # Supply completed REST responses for either jobs.query or jobs.insert.
+        api_call.reset_mock()
+        api_call.return_value = {
+            "jobReference": {"projectId": "project", "jobId": "execution"},
+            "configuration": {"query": {"query": expected}},
+            "status": {"state": "DONE"},
+            "jobComplete": True,
+            "schema": {"fields": []},
+            "totalRows": "0",
+            "rows": [],
+        }
+        cursor = connection.cursor()
+        execute = mocker.spy(cursor, "execute")
+        BaseEngineSpec.execute(cursor, process.spy_return, database)
+        execute.assert_called_once_with(process.spy_return)
+        execution_request = api_call.call_args_list[0].kwargs["data"]
+        execution_sql = (
+            execution_request["configuration"]["query"]["query"]
+            if "configuration" in execution_request
+            else execution_request["query"]
+        )
+        assert warning_request["configuration"]["query"]["query"] == execution_sql
+        assert " ".join(execution_sql.split()) == expected
+    finally:
+        connection.close()
+        client.close()
+
+
+def test_warning_dry_run_unverified_bigquery_subclass_is_unsupported(
+    mocker: MockerFixture,
+) -> None:
+    """A subclass must explicitly verify warning support before opting in."""
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    class UnverifiedBigQuery(BigQueryEngineSpec):
+        """A connector with unverified dry-run semantics."""
+
+    database = mocker.MagicMock()
+    assert UnverifiedBigQuery.get_query_cost_warning_metric() is None
+    assert UnverifiedBigQuery.get_query_warning_check() is None
+    assert (
+        UnverifiedBigQuery.estimate_query_cost_for_warning(
+            database, None, "", "SELECT 1"
+        ).value
+        is None
+    )
+    database.get_raw_connection.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "statistics",
+    [
+        None,
+        [],
+        {},
+        {"query": []},
+        {"query": {"totalBytesProcessed": "1"}},
+        {
+            "query": {
+                "totalBytesProcessed": "1",
+                "totalBytesProcessedAccuracy": "PRECISE",
+            },
+            "rowLevelSecurityStatistics": "masked",
+        },
+        {
+            "query": {
+                "totalBytesProcessed": "1",
+                "totalBytesProcessedAccuracy": "PRECISE",
+            },
+            "rowLevelSecurityStatistics": {"rowLevelSecurityApplied": "false"},
+        },
+    ],
+)
+def test_warning_dry_run_malformed_metadata_is_unavailable(statistics: object) -> None:
+    """SDK response metadata must have the documented shape to prove a bound."""
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud.bigquery import Client, QueryJob
+
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    client = Client(project="project", credentials=AnonymousCredentials())
+    job = QueryJob("dry-run", "SELECT 1", client)
+    job._properties["statistics"] = statistics
+    estimate = BigQueryEngineSpec._query_cost_warning_estimate(job)
+    assert estimate.value is None or estimate.accuracy is None
+
+
+def test_warning_dry_run_non_mapping_job_resource_is_unavailable(
+    mocker: MockerFixture,
+) -> None:
+    """A job without a resource mapping cannot prove a bound."""
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud.bigquery import Client, QueryJob
+
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    client = Client(project="project", credentials=AnonymousCredentials())
+    job = QueryJob("dry-run", "SELECT 1", client)
+    mocker.patch.object(job, "_properties", None)
+    assert BigQueryEngineSpec._query_cost_warning_estimate(job).value is None
+
+
+@pytest.mark.parametrize("sql", ["SELECT 1; SELECT 2", "CREATE TABLE t AS SELECT 1"])
+def test_warning_dry_run_unsupported_script_does_not_contact_bigquery(
+    mocker: MockerFixture, sql: str
+) -> None:
+    """Warning estimates do not submit unsupported scripts or CTAS jobs."""
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    database = mocker.MagicMock()
+    assert (
+        BigQueryEngineSpec.estimate_query_cost_for_warning(
+            database, None, "", sql
+        ).value
+        is None
+    )
+    database.get_raw_connection.assert_not_called()
+
+
+@pytest.mark.parametrize("bigquery_driver", [False, True])
+def test_warning_dry_run_without_driver_client_does_not_contact_bigquery(
+    mocker: MockerFixture, bigquery_driver: bool
+) -> None:
+    """Only the BigQuery DB-API connection's own SDK client may run the dry run."""
+    from google.cloud.bigquery.dbapi import Connection
+
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    driver_connection = (
+        mocker.MagicMock(spec=Connection, _client=object())
+        if bigquery_driver
+        else object()
+    )
+    database = mocker.MagicMock()
+    database.get_raw_connection.return_value.__enter__.return_value = SimpleNamespace(
+        driver_connection=driver_connection
+    )
+    assert (
+        BigQueryEngineSpec.estimate_query_cost_for_warning(
+            database, "project", "dataset", "SELECT 1"
+        ).value
+        is None
+    )
+    database.get_raw_connection.assert_called_once()
+    database.mutate_sql_based_on_config.assert_not_called()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("status", [400, 401, 403, 429, 500, 501, 502, 503, 504])
+def test_warning_transient_provider_errors_require_confirmation(
+    mocker: MockerFixture, status: int, wrapped: bool
+) -> None:
+    """Only recognized server failures become unavailable; client errors still raise."""
+    from google.api_core.exceptions import from_http_status, RetryError
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud.bigquery import Client
+    from google.cloud.bigquery.dbapi import Connection
+
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+    from superset.db_engine_specs.query_warning import QueryCostThresholdCheck
+
+    client = Client(project="project", credentials=AnonymousCredentials())
+    connection = Connection(client=client, prefer_bqstorage_client=False)
+    database = mocker.MagicMock(db_engine_spec=BigQueryEngineSpec)
+    database.mutate_sql_based_on_config.side_effect = lambda sql, **kwargs: sql
+    database.get_raw_connection.return_value.__enter__.return_value = SimpleNamespace(
+        driver_connection=connection
+    )
+    error = from_http_status(status, "provider error")
+    if wrapped:
+        error = RetryError("retries exhausted", error)
+    query = mocker.patch.object(client, "query", side_effect=error)
+    try:
+        check = QueryCostThresholdCheck("bytes_processed")
+        rule = {"enabled": True, "metric": "bytes_processed", "threshold": 10}
+        if status in {500, 502, 503, 504}:
+            result = check.assess(database, "project", "dataset", "SELECT 1", rule)
+            assert result["action"] == "confirm"
+            assert result["reason"] == "unavailable"
+            assert "temporarily" in result["message"]
+        else:
+            with pytest.raises(type(error)):
+                check.assess(database, "project", "dataset", "SELECT 1", rule)
+        query.assert_called_once()
+        assert query.call_args.kwargs["job_config"].dry_run is True
+    finally:
+        connection.close()
+        client.close()
+
+
+def test_get_dbapi_mapped_exception_refresh_error() -> None:
+    """
+    A rejected service-account key (``invalid_grant``) is a client error, not a 500.
+    """
+    from google.auth.exceptions import RefreshError
+
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+    from superset.db_engine_specs.exceptions import (
+        SupersetDBAPIConnectionError,
+        SupersetDBAPICredentialsError,
+    )
+
+    ex = BigQueryEngineSpec.get_dbapi_mapped_exception(
+        RefreshError("invalid_grant: Invalid JWT Signature.")
+    )
+    assert isinstance(ex, SupersetDBAPICredentialsError)
+    assert isinstance(ex, SupersetDBAPIConnectionError)
+    assert ex.status == 400
+
+
+def test_get_catalog_names_quota_exceeded(mocker: MockerFixture) -> None:
+    """
+    Test that a BigQuery quota error is surfaced as a typed DBAPI error.
+    """
+    from google.api_core.exceptions import Forbidden
+
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+    from superset.db_engine_specs.exceptions import SupersetDBAPIOperationalError
+
+    client = mock.Mock()
+    client.list_projects.side_effect = Forbidden(
+        "Quota exceeded: Your user exceeded quota for concurrent projects.list requests"
+    )
+    mocker.patch.object(BigQueryEngineSpec, "_get_client", return_value=client)
+
+    with pytest.raises(SupersetDBAPIOperationalError, match="quota exceeded"):
+        BigQueryEngineSpec.get_catalog_names(mock.MagicMock(), mock.MagicMock())
+
+
+def test_get_catalog_names_other_forbidden_propagates(mocker: MockerFixture) -> None:
+    """
+    Test that non-quota 403 errors are not rewritten.
+    """
+    from google.api_core.exceptions import Forbidden
+
+    from superset.db_engine_specs.bigquery import BigQueryEngineSpec
+
+    client = mock.Mock()
+    client.list_projects.side_effect = Forbidden("permission denied")
+    mocker.patch.object(BigQueryEngineSpec, "_get_client", return_value=client)
+
+    with pytest.raises(Forbidden):
+        BigQueryEngineSpec.get_catalog_names(mock.MagicMock(), mock.MagicMock())

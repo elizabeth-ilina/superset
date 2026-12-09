@@ -48,12 +48,21 @@ from superset.db_engine_specs.base import (
     BasicPropertiesType,
     DatabaseCategory,
 )
-from superset.db_engine_specs.exceptions import SupersetDBAPIConnectionError
+from superset.db_engine_specs.exceptions import (
+    SupersetDBAPIConnectionError,
+    SupersetDBAPICredentialsError,
+    SupersetDBAPIOperationalError,
+)
+from superset.db_engine_specs.query_warning import (
+    QueryCostEstimate,
+    QueryCostThresholdCheck,
+)
 from superset.errors import SupersetError, SupersetErrorType
 from superset.exceptions import SupersetException
 from superset.sql.parse import SQLScript, Table
 from superset.superset_typing import FetchedRows, ResultSetColumnType
 from superset.utils import core as utils, json
+from superset.utils.fetch_memory_cap import is_fetch_memory_cap_disabled
 from superset.utils.hashing import hash_from_str
 
 if TYPE_CHECKING:
@@ -63,7 +72,16 @@ logger = logging.getLogger(__name__)
 
 try:
     import google.auth
+    from google.api_core.exceptions import (
+        BadGateway,
+        GatewayTimeout,
+        InternalServerError,
+        RetryError,
+        ServerError,
+        ServiceUnavailable,
+    )
     from google.cloud import bigquery
+    from google.cloud.bigquery.dbapi import Connection as BigQueryConnection
     from google.oauth2 import service_account
 
     dependencies_installed = True
@@ -225,6 +243,9 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
 
     engine = "bigquery"
     engine_name = "Google BigQuery"
+    # The engine's default text comparison is binary, so a mirrored
+    # ``partition_col = T(v)`` agrees with the ``col = v`` it stands in for.
+    binary_string_comparison = True
     max_column_name_length = 128
     disable_ssh_tunneling = True
 
@@ -410,6 +431,59 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
         return None
 
     @classmethod
+    def get_fetch_memory_cap(cls) -> int | None:
+        """
+        The configured fetch memory budget in MB, or ``None`` when disabled.
+        """
+        # ``BQ_FETCH_MAX_MB`` has a default in ``config.py``, so use bracket
+        # access in-context — a missing key should surface as a loud KeyError
+        # rather than be silently masked by a duplicated default here. The
+        # 200 fallback is only used when running outside an app context
+        # (e.g., direct unit-test calls to ``fetch_data``).
+        max_mb: int | None = (
+            current_app.config["BQ_FETCH_MAX_MB"] if has_app_context() else 200
+        )
+        # ``None`` or ``0`` turns the cap off.
+        return max_mb or None
+
+    @classmethod
+    def has_fetch_memory_cap(cls) -> bool:
+        """
+        BigQuery fetches may stop at ``BQ_FETCH_MAX_MB``.
+
+        This holds even while the setting is ``None``/``0``, so results cached
+        before an operator changes it stay keyed apart from downloads.
+        """
+        return True
+
+    @staticmethod
+    def _record_fetch_memory_limit(row_count: int, memory_limited: bool) -> None:
+        """Accumulate truncation across a chart's main and time-offset fetches."""
+        if not has_request_context():
+            return
+        was_limited = getattr(g, "bq_memory_limited", False)
+        g.bq_memory_limited = was_limited or memory_limited
+        if memory_limited:
+            g.bq_memory_limited_row_count = (
+                min(g.bq_memory_limited_row_count, row_count)
+                if was_limited
+                else row_count
+            )
+        elif not was_limited:
+            g.bq_memory_limited_row_count = row_count
+
+    @classmethod
+    def _fetch_all_data(
+        cls, cursor: Any, limit: int | None = None
+    ) -> list[tuple[Any, ...]]:
+        """Fetch without the memory budget, up to ``limit`` rows."""
+        data = super().fetch_data(cursor, limit)
+        if data and type(data[0]).__name__ == "Row":
+            data = [r.values() for r in data]  # type: ignore
+        cls._record_fetch_memory_limit(len(data), False)
+        return data
+
+    @classmethod
     def fetch_data(cls, cursor: Any, limit: int | None = None) -> list[tuple[Any, ...]]:  # noqa: C901
         """
         Progressive fetch for BigQuery to prevent browser memory overload.
@@ -418,15 +492,14 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
         total number of rows that fit within ``BQ_FETCH_MAX_MB``.
         Falls back to the parent implementation if the initial read fails.
         Errors after consuming rows propagate instead of returning partial data.
+
+        The budget is skipped when ``BQ_FETCH_MAX_MB`` is ``None``/``0`` and
+        for fetches that are not rendered in the browser (file exports), which
+        run inside ``fetch_memory_cap_disabled``.
         """
-        # ``BQ_FETCH_MAX_MB`` has a default in ``config.py``, so use bracket
-        # access in-context — a missing key should surface as a loud KeyError
-        # rather than be silently masked by a duplicated default here. The
-        # 200 fallback is only used when running outside an app context
-        # (e.g., direct unit-test calls to ``fetch_data``).
-        max_mb: int = (
-            current_app.config["BQ_FETCH_MAX_MB"] if has_app_context() else 200
-        )
+        max_mb = cls.get_fetch_memory_cap()
+        if max_mb is None or is_fetch_memory_cap_disabled():
+            return cls._fetch_all_data(cursor, limit)
         max_bytes = max_mb * 1024 * 1024
 
         first_batch: list[Any] = []
@@ -439,9 +512,7 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
             first_batch = cursor.fetchmany(initial_batch_size)
 
             if not first_batch:
-                if has_request_context():
-                    g.bq_memory_limited = False
-                    g.bq_memory_limited_row_count = 0
+                cls._record_fetch_memory_limit(0, False)
                 return []
 
             # Support BigQuery Row objects (PR #4071)
@@ -474,9 +545,7 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
                     and rows_fetched == initial_batch_size
                     and bool(cursor.fetchmany(1))
                 )
-                if has_request_context():
-                    g.bq_memory_limited = memory_limited
-                    g.bq_memory_limited_row_count = len(first_batch)
+                cls._record_fetch_memory_limit(len(first_batch), memory_limited)
                 return FetchedRows(first_batch, truncated=memory_limited)
 
             # Fetch one extra row to confirm truncation without false positives
@@ -491,9 +560,7 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
 
             data = first_batch + second_batch
 
-            if has_request_context():
-                g.bq_memory_limited = memory_limited
-                g.bq_memory_limited_row_count = len(data)
+            cls._record_fetch_memory_limit(len(data), memory_limited)
             return FetchedRows(data, truncated=memory_limited)
 
         except Exception as ex:  # pylint: disable=broad-except
@@ -503,13 +570,7 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
             if first_batch:
                 raise cls.get_dbapi_mapped_exception(ex) from ex
             # An initial read failure leaves no buffered rows to lose.
-            data = super().fetch_data(cursor, limit)
-            if data and type(data[0]).__name__ == "Row":
-                data = [r.values() for r in data]  # type: ignore
-            if has_request_context():
-                g.bq_memory_limited = False
-                g.bq_memory_limited_row_count = len(data) if data else 0
-            return data
+            return cls._fetch_all_data(cursor, limit)
 
     @staticmethod
     def _mutate_label(label: str) -> str:
@@ -639,8 +700,19 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
         database: Database,
         table: Table,
     ) -> dict[str, Any]:
-        payload = {}
-        partition_column = cls.get_time_partition_column(database, table)
+        from google.api_core.exceptions import NotFound
+
+        payload: dict[str, Any] = {}
+        try:
+            partition_column = cls.get_time_partition_column(database, table)
+        except NotFound:
+            # The table was dropped/renamed (or is otherwise not resolvable);
+            # partition metadata is optional enrichment, so degrade gracefully.
+            logger.warning(
+                "BigQuery table %s not found while fetching extra metadata",
+                table,
+            )
+            return payload
         with cls.get_engine(
             database, catalog=table.catalog, schema=table.schema
         ) as engine:
@@ -837,6 +909,9 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
 
         In BigQuery, a catalog is called a "project".
         """
+        # pylint: disable=import-outside-toplevel
+        from google.api_core.exceptions import Forbidden, TooManyRequests
+
         engine: Engine
         with database.get_sqla_engine() as engine:
             try:
@@ -850,7 +925,17 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
                 # return {} here, since it will be repopulated when creds are added
                 return set()
 
-            projects = client.list_projects()
+            try:
+                projects = list(client.list_projects())
+            except (Forbidden, TooManyRequests) as ex:
+                if isinstance(ex, Forbidden) and "quota" not in str(ex).lower():
+                    raise
+                raise SupersetDBAPIOperationalError(
+                    __(
+                        "BigQuery quota exceeded while listing projects. Please "
+                        "retry later or request a quota increase from Google Cloud."
+                    )
+                ) from ex
 
         return {project.project_id for project in projects}
 
@@ -902,6 +987,115 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
         return True
 
     @classmethod
+    def get_query_warning_check(cls) -> QueryCostThresholdCheck | None:
+        """Opt only the verified BigQueryEngineSpec into native cost warnings."""
+        return (
+            QueryCostThresholdCheck("bytes_processed")
+            if cls is BigQueryEngineSpec
+            else None
+        )
+
+    @classmethod
+    def estimate_query_cost_for_warning(
+        cls,
+        database: Database,
+        catalog: str | None,
+        schema: str,
+        sql: str,
+    ) -> QueryCostEstimate:
+        """Dry-run with the execution connection's client and job defaults."""
+        if cls.get_query_warning_check() is None or not dependencies_installed:
+            return QueryCostEstimate()
+        script = SQLScript(sql, engine=cls.engine)
+        if len(script.statements) != 1 or not script.statements[0].is_select():
+            return QueryCostEstimate()
+        with database.get_raw_connection(
+            catalog=catalog, schema=schema, source=utils.QuerySource.SQL_LAB
+        ) as connection:
+            dbapi_connection = connection.driver_connection
+            if not isinstance(dbapi_connection, BigQueryConnection):
+                return QueryCostEstimate()
+            # google-cloud-bigquery's DB-API has no public client accessor.
+            # Tested with the minimum supported SDK/driver and installed versions.
+            client = getattr(dbapi_connection, "_client", None)
+            if not isinstance(client, bigquery.Client):
+                return QueryCostEstimate()
+            # Direct SDK calls bypass DBAPI's percent unescaping for parameters=None.
+            try:
+                job = client.query(
+                    cls.process_statement(script.statements[0], database).replace(
+                        "%%", "%"
+                    ),
+                    job_config=bigquery.QueryJobConfig(dry_run=True),
+                    job_retry=None,
+                )
+            except (ServerError, RetryError) as ex:
+                cause = ex.cause if isinstance(ex, RetryError) else ex
+                if not isinstance(
+                    cause,
+                    (
+                        InternalServerError,
+                        BadGateway,
+                        ServiceUnavailable,
+                        GatewayTimeout,
+                    ),
+                ):
+                    raise
+                return QueryCostEstimate(
+                    unavailable_reason=__(
+                        "BigQuery is temporarily unable to provide "
+                        "a query cost estimate."
+                    )
+                )
+            return cls._query_cost_warning_estimate(job)
+
+    @staticmethod
+    def _query_cost_warning_estimate(job: bigquery.QueryJob) -> QueryCostEstimate:
+        """Read response statistics without rounding or SDK integer coercion."""
+        # The public serializer omits response statistics, and the SDK exposes
+        # neither accuracy nor row-security metadata through public accessors.
+        resource = getattr(job, "_properties", {})
+        if not isinstance(resource, dict):
+            return QueryCostEstimate()
+        statistics = resource.get("statistics", {})
+        if not isinstance(statistics, dict):
+            return QueryCostEstimate()
+        query_statistics = statistics.get("query", {})
+        row_security_statistics = statistics.get("rowLevelSecurityStatistics", {})
+        if not isinstance(query_statistics, dict) or not isinstance(
+            row_security_statistics, dict
+        ):
+            return QueryCostEstimate()
+        accuracy = query_statistics.get("totalBytesProcessedAccuracy")
+        row_security_applied = row_security_statistics.get("rowLevelSecurityApplied")
+        if row_security_applied is not None and not isinstance(
+            row_security_applied, bool
+        ):
+            return QueryCostEstimate()
+        if row_security_applied is True:
+            return QueryCostEstimate(
+                unavailable_reason=__(
+                    "BigQuery cannot provide an estimate when row-level "
+                    "security hides usage."
+                )
+            )
+        bytes_processed = query_statistics.get("totalBytesProcessed")
+        # The REST API represents int64 byte counts as decimal strings.
+        if isinstance(bytes_processed, str) and re.fullmatch(
+            r"[0-9]+", bytes_processed
+        ):
+            try:
+                bytes_processed = int(bytes_processed)
+            except ValueError:
+                bytes_processed = None
+        if isinstance(bytes_processed, bool) or not isinstance(bytes_processed, int):
+            bytes_processed = None
+        return QueryCostEstimate.from_value(
+            bytes_processed,
+            accuracy if isinstance(accuracy, str) else None,
+        )
+
+    @classmethod
     def custom_estimate_statement_cost(
         cls,
         statement: str,
@@ -917,11 +1111,13 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
         # TODO: Humanize in case more db engine specs need to be added,
         # this should be made a function outside this scope.
         byte_division = 1024
-        if hasattr(query_job, "total_bytes_processed"):
-            query_bytes_processed = query_job.total_bytes_processed
+        query_bytes_processed = getattr(query_job, "total_bytes_processed", None)
+        if isinstance(query_bytes_processed, int) and not isinstance(
+            query_bytes_processed, bool
+        ):
             if query_bytes_processed // byte_division == 0:
                 byte_type = "B"
-                total_bytes_processed = query_bytes_processed
+                total_bytes_processed: int | float = query_bytes_processed
             elif query_bytes_processed // (byte_division**2) == 0:
                 byte_type = "KB"
                 total_bytes_processed = round(query_bytes_processed / byte_division, 2)
@@ -986,9 +1182,14 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
     @classmethod
     def get_dbapi_exception_mapping(cls) -> dict[type[Exception], type[Exception]]:
         # pylint: disable=import-outside-toplevel
-        from google.auth.exceptions import DefaultCredentialsError
+        from google.auth.exceptions import DefaultCredentialsError, RefreshError
 
-        return {DefaultCredentialsError: SupersetDBAPIConnectionError}
+        return {
+            DefaultCredentialsError: SupersetDBAPIConnectionError,
+            # e.g. ``invalid_grant: Invalid JWT Signature`` after the service
+            # account key was rotated or revoked
+            RefreshError: SupersetDBAPICredentialsError,
+        }
 
     @classmethod
     def validate_parameters(
